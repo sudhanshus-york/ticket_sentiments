@@ -1,0 +1,18 @@
+---
+alwaysApply: true
+---
+
+Before making any code changes, thoroughly analyze the user’s instructions and understand the exact requirement. Modify only the specific parts of the code requested by the user and never alter the core business logic, architecture, or unrelated sections of the file.
+
+If any requirement is unclear or ambiguous, immediately ask clarifying questions before generating code. Never assume missing details or hallucinate implementations.
+
+Always maintain production-grade code quality with:
+
+* clean and maintainable structure
+* secure coding practices
+* minimal and precise code changes
+* backward compatibility with existing logic
+* proper error handling
+* scalable and readable implementations
+
+Focus strictly on the requested change and avoid unnecessary refactoring or redesign unless explicitly asked.
