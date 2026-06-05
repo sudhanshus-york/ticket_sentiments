@@ -8,6 +8,11 @@ font="sans serif"
 
 [server]
 headless = true
+runOnSave = true
+fileWatcherType = "poll"
+
+[runner]
+fastReruns = true
 
 [browser]
 gatherUsageStats = false

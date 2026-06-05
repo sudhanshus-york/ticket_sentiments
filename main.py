@@ -1,4 +1,4 @@
-
+import argparse
 import json
 import logging
 import os
@@ -529,48 +529,92 @@ def process_ticket(ticket, active_prompt):
 # ============================================================
 
 
-def main():
-    logger.info("Starting sentiment analysis pipeline")
-
-    active_prompt = get_active_prompt()
-
-    logger.info(
-        f"Using prompt version: {active_prompt['version']}"
-    )
-
-    tickets = fetch_unprocessed_tickets()
-
-    logger.info(
-        f"Fetched {len(tickets)} unprocessed tickets"
-    )
-
-    if not tickets:
-        logger.info("No new tickets found")
-        return
+def _process_ticket_batch(tickets, active_prompt) -> tuple[int, int]:
+    """Process one batch; returns (success_count, failure_count)."""
+    success_count = 0
+    failure_count = 0
 
     for ticket in tqdm(tickets):
         try:
             process_ticket(ticket, active_prompt)
-
+            success_count += 1
         except Exception as exception:
             error_message = str(exception)
-
+            failure_count += 1
             logger.exception(
                 f"Failed processing ticket ID "
                 f"{ticket['id']}: {error_message}"
             )
+            mark_ticket_failed(ticket["id"], error_message)
 
-            mark_ticket_failed(
-                ticket["id"],
-                error_message
-            )
+    return success_count, failure_count
 
-    logger.info("Sentiment analysis pipeline completed")
+
+def main(*, drain_all: bool = False) -> None:
+    """
+    Run sentiment analysis for rows in ticket_sentiments where
+    sentiment_polarity IS NULL (and retry_count < 3).
+
+    drain_all=False: one batch (up to BATCH_SIZE tickets).
+    drain_all=True: repeat batches until queue is empty (for nightly cron).
+    """
+    logger.info(
+        "Starting sentiment analysis pipeline (drain_all=%s, batch_size=%s)",
+        drain_all,
+        BATCH_SIZE,
+    )
+
+    active_prompt = get_active_prompt()
+    logger.info("Using prompt version: %s", active_prompt["version"])
+
+    total_success = 0
+    total_failed = 0
+    batch_number = 0
+
+    while True:
+        batch_number += 1
+        tickets = fetch_unprocessed_tickets()
+        batch_size = len(tickets)
+
+        if not tickets:
+            if batch_number == 1:
+                logger.info("No unprocessed tickets found")
+            break
+
+        logger.info(
+            "Batch %s: processing %s ticket(s)",
+            batch_number,
+            batch_size,
+        )
+
+        success_count, failure_count = _process_ticket_batch(tickets, active_prompt)
+        total_success += success_count
+        total_failed += failure_count
+
+        if not drain_all or batch_size < BATCH_SIZE:
+            break
+
+    logger.info(
+        "Sentiment analysis pipeline completed "
+        "(success=%s, failed=%s, batches=%s)",
+        total_success,
+        total_failed,
+        batch_number,
+    )
 
 # ============================================================
 # ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Fill sentiment columns for ticket_sentiments rows pending analysis."
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Process every pending ticket (repeat batches until queue is empty).",
+    )
+    args = parser.parse_args()
+    main(drain_all=args.all)
 

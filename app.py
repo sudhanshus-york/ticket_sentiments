@@ -16,6 +16,10 @@ import streamlit as st
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 
+from google_auth import render_signed_in_user_controls, require_google_login
+
+load_dotenv()
+
 # ============================================================
 # PAGE CONFIG
 # ============================================================
@@ -26,6 +30,8 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+ORG_HEALTH_UI_REVISION = "org-health-v6"
 
 # ============================================================
 # LOGGING
@@ -38,13 +44,21 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+_APP_DIR = Path(__file__).resolve().parent
+
+
+def dashboard_build_id() -> str:
+    """Deploy fingerprint (BUILD_VERSION.txt); used for CSS cache-bust and logs."""
+    version_file = _APP_DIR / "BUILD_VERSION.txt"
+    try:
+        return version_file.read_text(encoding="utf-8").strip().splitlines()[0]
+    except OSError:
+        return "dev-local"
+
 
 def render_html(html: str) -> None:
-    """Render HTML without markdown treating indentation as code blocks."""
-    st.markdown(
-        textwrap.dedent(html).strip(),
-        unsafe_allow_html=True,
-    )
+    """Render raw HTML inside the dashboard (unsafe_allow_html bypasses markdown parser)."""
+    st.markdown(textwrap.dedent(html).strip(), unsafe_allow_html=True)
 
 
 def kpi_card_html(title, value, subtitle, bg) -> str:
@@ -799,47 +813,188 @@ def build_organizational_health_monthly_data(
     return monthly, summary
 
 
-def _render_org_health_executive_banner(summary: dict) -> None:
+def _compute_monthly_negative_share(tickets_df: pd.DataFrame) -> pd.DataFrame:
+    """Monthly % of tickets with negative polarity (presentation-only)."""
+    if tickets_df.empty or "ticket_created_at" not in tickets_df.columns:
+        return pd.DataFrame(columns=["month_period", "negative_pct"])
+    if "sentiment_polarity" not in tickets_df.columns:
+        return pd.DataFrame(columns=["month_period", "negative_pct"])
+
+    monthly_df = tickets_df.drop_duplicates(subset=["id"]).copy()
+    monthly_df["month_period"] = monthly_df["ticket_created_at"].dt.to_period("M")
+    monthly_df["is_negative"] = (
+        monthly_df["sentiment_polarity"].fillna("").astype(str).str.lower() == "negative"
+    )
+    grouped = monthly_df.groupby("month_period", as_index=False).agg(
+        negative_pct=("is_negative", lambda s: round(float(s.mean()) * 100, 1)),
+    )
+    return grouped
+
+
+def _build_org_health_leadership_brief(
+    monthly: pd.DataFrame,
+    summary: dict,
+    negative_by_month: pd.DataFrame | None = None,
+) -> dict:
+    """Data-driven narrative for leadership (no change to risk score math)."""
+    latest = monthly.iloc[-1]
+    prev = monthly.iloc[-2] if len(monthly) >= 2 else None
+    bullets: list[str] = []
+
+    score_now = float(summary["current_risk_score"])
     level = summary["current_risk_level"]
     direction = summary["current_direction"]
+
+    if direction == "Improving":
+        trend_clause = "risk pressure is easing compared with last month"
+    elif direction == "Deteriorating":
+        trend_clause = "risk pressure is building compared with last month"
+    else:
+        trend_clause = "risk pressure is broadly unchanged month over month"
+
+    headline = (
+        f"{trend_clause.capitalize()} — organizational risk is {level} "
+        f"at {score_now:.0f}/100 across {int(latest['total_tickets'])} tickets "
+        f"in {latest['month']}."
+    )
+
+    if prev is not None:
+        ticket_delta = int(latest["total_tickets"]) - int(prev["total_tickets"])
+        if ticket_delta > 0:
+            bullets.append(
+                f"Ticket volume increased by {ticket_delta} "
+                f"({int(prev['total_tickets'])} in {prev['month']} → "
+                f"{int(latest['total_tickets'])} in {latest['month']})."
+            )
+        elif ticket_delta < 0:
+            bullets.append(
+                f"Ticket volume decreased by {abs(ticket_delta)} "
+                f"({int(prev['total_tickets'])} in {prev['month']} → "
+                f"{int(latest['total_tickets'])} in {latest['month']})."
+            )
+        else:
+            bullets.append(
+                f"Ticket volume was unchanged at {int(latest['total_tickets'])} tickets."
+            )
+
+        risk_delta = score_now - float(prev["risk_score"])
+        if abs(risk_delta) >= ORG_HEALTH_DIRECTION_THRESHOLD:
+            word = "rose" if risk_delta > 0 else "fell"
+            bullets.append(
+                f"Risk score {word} by {abs(risk_delta):.0f} points "
+                f"({float(prev['risk_score']):.0f} → {score_now:.0f})."
+            )
+        else:
+            bullets.append(
+                f"Risk score moved slightly ({float(prev['risk_score']):.0f} → {score_now:.0f})."
+            )
+
+        if str(latest["dominant_emotion"]) != str(prev["dominant_emotion"]):
+            bullets.append(
+                f"Dominant ticket emotion shifted from {prev['dominant_emotion']} "
+                f"to {latest['dominant_emotion']}."
+            )
+        else:
+            bullets.append(
+                f"Dominant ticket emotion stayed {latest['dominant_emotion']}."
+            )
+    else:
+        bullets.append(
+            f"Single month in view: {int(latest['total_tickets'])} tickets, "
+            f"dominant emotion {latest['dominant_emotion']}."
+        )
+
+    if negative_by_month is not None and not negative_by_month.empty:
+        neg_latest = negative_by_month.loc[
+            negative_by_month["month_period"] == latest["month_period"],
+            "negative_pct",
+        ]
+        if not neg_latest.empty:
+            neg_val = float(neg_latest.iloc[0])
+            bullets.append(
+                f"{neg_val:.0f}% of tickets in {latest['month']} carried negative sentiment."
+            )
+            if prev is not None:
+                neg_prev = negative_by_month.loc[
+                    negative_by_month["month_period"] == prev["month_period"],
+                    "negative_pct",
+                ]
+                if not neg_prev.empty:
+                    neg_delta = neg_val - float(neg_prev.iloc[0])
+                    if abs(neg_delta) >= 3:
+                        word = "rose" if neg_delta > 0 else "fell"
+                        bullets.append(
+                            f"Negative-sentiment share {word} by {abs(neg_delta):.0f} "
+                            f"percentage points month over month."
+                        )
+
+    if str(summary["highest_risk_month"]) != str(latest["month"]):
+        bullets.append(
+            f"Peak risk month in this period: {summary['highest_risk_month']}."
+        )
+
+    return {
+        "headline": headline,
+        "bullets": bullets[:3],
+        "direction": direction,
+        "level": level,
+        "score_now": score_now,
+    }
+
+
+def _render_org_health_section_header_and_guide() -> None:
+    """Compact leadership intro directly under the section title."""
+    render_html(
+        f"""
+        <div class="panel-title dashboard-fade-in">Organizational Health Trend</div>
+        <div class="panel-subtitle org-health-panel-subtitle">
+            Monthly workforce risk and ticket volume — is pressure rising or easing?
+        </div>
+        <div class="org-health-guide-compact dashboard-fade-in"
+             data-section="{ORG_HEALTH_UI_REVISION}">
+            <p>
+                <strong>Organizational Risk Score (0–100)</strong> combines average
+                frustration, anxiety, urgency, and anger on tickets each month.
+                Higher scores mean stronger negative workforce signals—not more
+                tickets alone.
+                <strong>Levels:</strong> 0–25 Low · 26–50 Medium · 51–75 High · 76–100 Critical.
+                <strong>Trend</strong> compares the latest month to the previous month.
+            </p>
+        </div>
+        """
+    )
+
+
+def _render_org_health_leadership_brief(brief: dict) -> None:
+    bullets_html = "".join(
+        f"<li>{_html.escape(item)}</li>" for item in brief["bullets"]
+    )
     direction_class = {
         "Improving": "org-health-direction-improving",
         "Deteriorating": "org-health-direction-deteriorating",
         "Stable": "org-health-direction-stable",
-    }.get(direction, "org-health-direction-stable")
-
+    }.get(brief["direction"], "org-health-direction-stable")
     render_html(
         f"""
-        <div class="org-health-banner dashboard-fade-in">
-            <div class="org-health-banner-item">
-                <span class="org-health-banner-label">Months analyzed</span>
-                <span class="org-health-banner-value">{summary["months_analyzed"]}</span>
-            </div>
-            <div class="org-health-banner-item">
-                <span class="org-health-banner-label">Current risk level</span>
-                <span class="org-health-banner-value {_risk_level_css_class(level)}">
-                    {level}
+        <div class="org-health-brief dashboard-fade-in">
+            <div class="org-health-brief-label">This month at a glance</div>
+            <div class="org-health-brief-headline">{_html.escape(brief["headline"])}</div>
+            <div class="org-health-brief-meta">
+                Risk band:
+                <span class="{_risk_level_css_class(brief['level'])}">
+                    {_html.escape(brief['level'])}
                 </span>
+                · Trend:
+                <span class="{direction_class}">{_html.escape(brief['direction'])}</span>
             </div>
-            <div class="org-health-banner-item">
-                <span class="org-health-banner-label">Highest risk month</span>
-                <span class="org-health-banner-value">
-                    {_html.escape(str(summary["highest_risk_month"]))}
-                </span>
-            </div>
-            <div class="org-health-banner-item">
-                <span class="org-health-banner-label">Current direction</span>
-                <span class="org-health-banner-value {direction_class}">
-                    {_html.escape(direction)}
-                </span>
-            </div>
+            <ul class="org-health-brief-list">{bullets_html}</ul>
         </div>
         """
     )
 
 
 def _build_org_health_line_chart(monthly: pd.DataFrame):
-    """Single-line organizational risk score trend for executive review."""
+    """Risk score trend with monthly ticket volume for executive review."""
     customdata = list(
         zip(
             monthly["total_tickets"].astype(int),
@@ -847,6 +1002,16 @@ def _build_org_health_line_chart(monthly: pd.DataFrame):
         )
     )
     fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=monthly["month"],
+            y=monthly["total_tickets"],
+            name="Tickets",
+            marker_color="rgba(59, 130, 246, 0.35)",
+            yaxis="y2",
+            hovertemplate="Month: %{x}<br>Tickets: %{y}<extra></extra>",
+        )
+    )
     fig.add_trace(
         go.Scatter(
             x=monthly["month"],
@@ -865,7 +1030,7 @@ def _build_org_health_line_chart(monthly: pd.DataFrame):
             ),
         )
     )
-    for y_val, label, color in (
+    for y_val, _label, _color in (
         (25, "Low", "rgba(34, 197, 94, 0.08)"),
         (50, "Medium", "rgba(234, 179, 8, 0.06)"),
         (75, "High", "rgba(249, 115, 22, 0.06)"),
@@ -903,56 +1068,37 @@ def _build_org_health_line_chart(monthly: pd.DataFrame):
             tickfont=dict(size=13, color="#cbd5e1"),
             gridcolor="#334155",
         ),
+        yaxis2=dict(
+            title="Tickets",
+            overlaying="y",
+            side="right",
+            showgrid=False,
+            title_font=dict(size=14, color="#93c5fd"),
+            tickfont=dict(size=12, color="#93c5fd"),
+        ),
     )
     return fig
 
 
-def _build_org_health_snapshot_table_html(snapshot_df: pd.DataFrame) -> str:
-    rows = []
-    for _, row in snapshot_df.iterrows():
-        level = str(row["risk_level"])
-        rows.append(
-            "<tr>"
-            f"<td>{_html.escape(str(row['month']))}</td>"
-            f"<td>{float(row['risk_score']):.0f}</td>"
-            f"<td>{int(row['total_tickets'])}</td>"
-            f"<td>{_html.escape(str(row['dominant_emotion']))}</td>"
-            f'<td><span class="org-health-snapshot-level {_risk_level_css_class(level)}">'
-            f"{_html.escape(level)}</span></td>"
-            "</tr>"
-        )
-    body = "".join(rows) if rows else (
-        "<tr><td colspan='5' class='org-health-snapshot-empty'>No data</td></tr>"
-    )
-    return (
-        '<div class="org-health-snapshot-wrap">'
-        '<table class="org-health-snapshot-table">'
-        "<thead><tr>"
-        "<th>Month</th><th>Risk Score</th><th>Total Tickets</th>"
-        "<th>Dominant Emotion</th><th>Risk Level</th>"
-        "</tr></thead>"
-        f"<tbody>{body}</tbody></table></div>"
-    )
-
-
 def render_monthly_trend_section(tickets_df: pd.DataFrame) -> None:
-    """Executive organizational health trend — single risk line + snapshot table."""
+    """Executive organizational health trend — guide, brief, and trend chart."""
+    _render_org_health_section_header_and_guide()
+
     monthly, summary = build_organizational_health_monthly_data(tickets_df)
     if monthly.empty:
         st.info("No organizational health trend data for the selected period.")
         return
 
-    _render_org_health_executive_banner(summary)
-    st.plotly_chart(_build_org_health_line_chart(monthly), width="stretch")
+    negative_by_month = _compute_monthly_negative_share(tickets_df)
+    brief = _build_org_health_leadership_brief(monthly, summary, negative_by_month)
 
-    snapshot = monthly.sort_values("month_period", ascending=False).head(6)
+    _render_org_health_leadership_brief(brief)
     render_html(
-        '<div class="org-health-snapshot-title">Monthly Risk Snapshot</div>'
-        '<div class="org-health-snapshot-subtitle">'
-        "Last 6 months · risk score from frustration, anxiety, urgency, and anger averages"
+        '<div class="org-health-chart-caption">'
+        "Orange line = risk score · blue bars = tickets · hover for dominant emotion"
         "</div>"
-        + _build_org_health_snapshot_table_html(snapshot)
     )
+    st.plotly_chart(_build_org_health_line_chart(monthly), width="stretch")
 
 
 def _operational_filter_signature(
@@ -1667,6 +1813,8 @@ def render_dashboard_header_toolbar(
                 st.session_state["admin_authenticated"] = False
                 st.rerun()
 
+        render_signed_in_user_controls()
+
         if not can_filter:
             st.caption("Enter admin password to change the time range.")
 
@@ -1866,8 +2014,6 @@ def render_executive_briefing_section(summary: str, actions: list[str]) -> None:
 # LOAD ENV
 # ============================================================
 
-load_dotenv()
-
 DB_HOST = os.getenv("DB_HOST", "")
 DB_PORT = os.getenv("DB_PORT", "3306")
 DB_USER = os.getenv("DB_USER", "")
@@ -1905,17 +2051,36 @@ def format_status_summary(status_counts: pd.Series) -> str:
 
 
 def inject_dashboard_css() -> None:
-    """Load dashboard styles from app.css (single source of truth)."""
-    css_path = Path(__file__).resolve().parent / "app.css"
+    """Load app.css from the same folder as app.py; bust browser cache on file changes."""
+    css_path = _APP_DIR / "app.css"
+    build_id = dashboard_build_id()
     try:
         css = css_path.read_text(encoding="utf-8")
+        css_version = int(css_path.stat().st_mtime)
     except OSError:
         logger.warning("app.css not found at %s; dashboard styles skipped.", css_path)
+        st.error(
+            f"Dashboard CSS missing at `{css_path}`. "
+            "Run Streamlit from the project folder: "
+            "`./venv/bin/streamlit run app.py`"
+        )
         return
-    st.markdown(f"<style>\n{css}\n</style>", unsafe_allow_html=True)
+    st.markdown(
+        f'<style id="dashboard-css-{build_id}-{css_version}">\n{css}\n</style>',
+        unsafe_allow_html=True,
+    )
 
+
+if "dashboard_boot_logged" not in st.session_state:
+    st.session_state["dashboard_boot_logged"] = True
+    logger.info(
+        "Dashboard boot build=%s app_dir=%s",
+        dashboard_build_id(),
+        _APP_DIR,
+    )
 
 inject_dashboard_css()
+require_google_login()
 
 # ============================================================
 # LOAD DATA
@@ -2335,18 +2500,11 @@ with right:
     st.plotly_chart(fig_support, width="stretch")
 
 # ============================================================
-# MONTHLY TREND
+# ORGANIZATIONAL HEALTH TREND
 # ============================================================
 
-st.markdown(
-    '<div class="panel-title dashboard-fade-in">Organizational Health Trend</div>'
-    '<div class="panel-subtitle">'
-    "Monthly organizational risk score — direction and level for leadership review"
-    "</div>",
-    unsafe_allow_html=True,
-)
-
-render_monthly_trend_section(df)
+with st.container(key=f"org_health_{ORG_HEALTH_UI_REVISION}"):
+    render_monthly_trend_section(df)
 
 # ============================================================
 # OPERATIONAL TICKET INTELLIGENCE

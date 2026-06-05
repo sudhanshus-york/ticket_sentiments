@@ -1,0 +1,26 @@
+# Example systemd unit for production (copy to /etc/systemd/system/sentiment-dashboard.service)
+#
+#   sudo cp scripts/streamlit.service.example /etc/systemd/system/sentiment-dashboard.service
+#   sudo nano /etc/systemd/system/sentiment-dashboard.service   # fix paths and user
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sentiment-dashboard
+#
+# After each deploy of app.py / app.css:
+#   sudo systemctl restart sentiment-dashboard
+
+[Unit]
+Description=Ticket Sentiment Analytics Streamlit Dashboard
+After=network.target
+
+[Service]
+Type=simple
+User=deploy
+WorkingDirectory=/opt/tickets_sentiments_analysis
+ExecStart=/opt/tickets_sentiments_analysis/venv/bin/streamlit run app.py --server.port=8501 --server.headless=true
+Restart=on-failure
+RestartSec=5
+Environment=STREAMLIT_PORT=8501
+Environment=GOOGLE_AUTH_ENABLED=true
+
+[Install]
+WantedBy=multi-user.target

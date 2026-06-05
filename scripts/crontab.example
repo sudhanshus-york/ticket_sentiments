@@ -1,0 +1,13 @@
+# Daily sentiment pipeline at 11:00 PM (server local timezone).
+# Install:
+#   chmod +x /path/to/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
+#   crontab -e
+# Paste the line below (replace ROOT with your absolute project path):
+
+0 23 * * * /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
+
+# Verify:
+#   tail -f /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/logs/cron_sentiment_pipeline.log
+#
+# Manual test (processes all pending tickets):
+#   bash /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
