@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Nightly sentiment job: process all ticket_sentiments rows with NULL sentiment_polarity.
-# Install via scripts/crontab.example (daily 11:00 PM server local time).
+# Scheduled sentiment job: process all ticket_sentiments rows with NULL sentiment_polarity.
+# Install via scripts/crontab.example (every 4 hours, server local time).
 set -euo pipefail
 
 log_ts() { date "+%Y-%m-%d %H:%M:%S %z"; }

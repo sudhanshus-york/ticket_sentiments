@@ -1,12 +1,15 @@
-# Daily sentiment pipeline at 11:00 PM (server local timezone).
+# Sentiment pipeline every 4 hours (server local timezone).
+# Runs at minute 0 of every 4th hour: 12:00 AM, 4:00 AM, 8:00 AM, 12:00 PM, 4:00 PM, 8:00 PM.
+#
 # Install:
 #   chmod +x /path/to/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
 #   crontab -e
 # Paste the line below (replace ROOT with your absolute project path):
 
-0 23 * * * /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
+0 */4 * * * /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/scripts/run_sentiment_pipeline.sh
 
 # Verify:
+#   crontab -l
 #   tail -f /Users/sudhanshu.s/Documents/ticketing-system/tickets_sentiments_analysis/logs/cron_sentiment_pipeline.log
 #
 # Manual test (processes all pending tickets):

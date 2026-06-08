@@ -117,10 +117,15 @@ def _log_session_start_once() -> None:
     st.session_state[session_key] = True
 
 
-@lru_cache(maxsize=1)
-def _york_ie_logo_src() -> str:
-    """YORK·IE logo as a data URI for st.html (assets/york-ie-logo.png)."""
-    logo_path = Path(__file__).resolve().parent / "assets" / "york-ie-logo.png"
+def _york_logo_src() -> str:
+    """YORK · IE brand banner as a data URI (assets/york-logo.png)."""
+    logo_path = Path(__file__).resolve().parent / "assets" / "york-logo.png"
+    return _york_logo_src_cached(int(logo_path.stat().st_mtime))
+
+
+@lru_cache(maxsize=4)
+def _york_logo_src_cached(file_mtime: int) -> str:
+    logo_path = Path(__file__).resolve().parent / "assets" / "york-logo.png"
     encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
 
@@ -135,8 +140,8 @@ def render_login_gate() -> None:
         _render_html(
             f"""
             <div class="google-signin-panel dashboard-fade-in">
-                <img class="york-ie-logo" src="{_york_ie_logo_src()}"
-                     width="200" height="72" alt="YORK·IE" />
+                <img class="york-logo-banner" src="{_york_logo_src()}"
+                     alt="YORK · IE" />
                 <h1 class="google-signin-title">Sentiment Analytics</h1>
                 <p class="google-signin-subtitle">
                     Authenticate to access the sentiments dashboard

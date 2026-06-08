@@ -43,8 +43,6 @@ SIMILARITY_THRESHOLD = float(
     os.getenv("SIMILARITY_THRESHOLD", "0.85")
 )
 
-BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))
-
 # ============================================================
 # LOGGING
 # ============================================================
@@ -174,16 +172,10 @@ def fetch_unprocessed_tickets():
         WHERE sentiment_polarity IS NULL
         AND retry_count < 3
         ORDER BY ticket_created_at ASC
-        LIMIT :batch_size
     """)
 
     with engine.connect() as connection:
-        results = connection.execute(
-            query,
-            {
-                "batch_size": BATCH_SIZE
-            }
-        ).mappings().all()
+        results = connection.execute(query).mappings().all()
 
     return results
 
@@ -555,13 +547,12 @@ def main(*, drain_all: bool = False) -> None:
     Run sentiment analysis for rows in ticket_sentiments where
     sentiment_polarity IS NULL (and retry_count < 3).
 
-    drain_all=False: one batch (up to BATCH_SIZE tickets).
-    drain_all=True: repeat batches until queue is empty (for nightly cron).
+    drain_all=False: process all pending tickets in one run (retry failed rows until done).
+    drain_all=True: same behavior; kept for cron compatibility (scripts/run_sentiment_pipeline.sh).
     """
     logger.info(
-        "Starting sentiment analysis pipeline (drain_all=%s, batch_size=%s)",
+        "Starting sentiment analysis pipeline (drain_all=%s)",
         drain_all,
-        BATCH_SIZE,
     )
 
     active_prompt = get_active_prompt()
@@ -591,9 +582,6 @@ def main(*, drain_all: bool = False) -> None:
         total_success += success_count
         total_failed += failure_count
 
-        if not drain_all or batch_size < BATCH_SIZE:
-            break
-
     logger.info(
         "Sentiment analysis pipeline completed "
         "(success=%s, failed=%s, batches=%s)",
@@ -613,7 +601,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Process every pending ticket (repeat batches until queue is empty).",
+        help="Process every pending ticket until the queue is empty (default behavior).",
     )
     args = parser.parse_args()
     main(drain_all=args.all)
